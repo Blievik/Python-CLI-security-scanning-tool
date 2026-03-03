@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""
+SecureScout - A CLI Security Scanning Tool
+Performs port scanning and HTTP header security audits with rich terminal output.
+"""
+
+import argparse
+import socket
+import ssl
+import sys
+import urllib.request
+import urllib.error
+import concurrent.futures
+from datetime import datetime
+
+try:
+    from rich.console import Console
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
+    from rich.text import Text
+    from rich import box
+    from rich.columns import Columns
+    from rich.rule import Rule
+except ImportError:
+    print("Missing dependency: rich. Install with: pip install rich")
+    sys.exit(1)
+
+console = Console()
+
+BANNER = """
+[bold cyan]
+ ███████╗███████╗ ██████╗██╗   ██╗██████╗ ███████╗███████╗ ██████╗ ██╗   ██╗████████╗
+ ██╔════╝██╔════╝██╔════╝██║   ██║██╔══██╗██╔════╝██╔════╝██╔════╝██║   ██║╚══██╔══╝
+ ███████╗█████╗  ██║     ██║   ██║██████╔╝█████╗  ███████╗██║     ██║   ██║   ██║   
+ ╚════██║██╔══╝  ██║     ██║   ██║██╔══██╗██╔══╝  ╚════██║██║     ██║   ██║   ██║   
+ ███████║███████╗╚██████╗╚██████╔╝██║  ██║███████╗███████║╚██████╗╚██████╔╝   ██║   
+ ╚══════╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝╚══════╝ ╚═════╝ ╚═════╝   ╚═╝   
+[/bold cyan]
+[dim]  Security Scanning Tool  |  v1.0.0  |  Use responsibly and only on systems you own[/dim]
+"""
+
+# Security headers to check and their descriptions
+SECURITY_HEADERS = {
+    "Strict-Transport-Security": {
+        "description": "Enforces HTTPS connections",
+        "severity": "HIGH",
+        "recommendation": "Add: Strict-Transport-Security: max-age=31536000; includeSubDomains"
+    },
+    "Content-Security-Policy": {
+        "description": "Prevents XSS and injection attacks",
+        "severity": "HIGH",
+        "recommendation": "Define a strict CSP policy"
+    },
+    "X-Frame-Options": {
+        "description": "Prevents clickjacking attacks",
+        "severity": "MEDIUM",
+        "recommendation": "Add: X-Frame-Options: DENY or SAMEORIGIN"
+    },
+    "X-Content-Type-Options": {
+        "description": "Prevents MIME-type sniffing",
+        "severity": "MEDIUM",
+        "recommendation": "Add: X-Content-Type-Options: nosniff"
+    },
+    "Referrer-Policy": {
+        "description": "Controls referrer information",
+        "severity": "LOW",
+        "recommendation": "Add: Referrer-Policy: strict-origin-when-cross-origin"
+    },
+    "Permissions-Policy": {
+        "description": "Controls browser feature permissions",
+        "severity": "LOW",
+        "recommendation": "Add: Permissions-Policy: geolocation=(), microphone=(), camera=()"
+    },
+    "X-XSS-Protection": {
+        "description": "Legacy XSS filter (deprecated but informative)",
+        "severity": "LOW",
+        "recommendation": "Add: X-XSS-Protection: 1; mode=block"
+    },
+    "Cache-Control": {
+        "description": "Controls caching behavior",
+        "severity": "LOW",
+        "recommendation": "Add: Cache-Control: no-store for sensitive pages"
+    },
+}
+
+# Common ports with service names
+COMMON_PORTS = {
+    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP",
+    53: "DNS", 80: "HTTP", 110: "POP3", 143: "IMAP",
+    443: "HTTPS", 445: "SMB", 3306: "MySQL", 3389: "RDP",
+    5432: "PostgreSQL", 6379: "Redis", 8080: "HTTP-Alt",
+    8443: "HTTPS-Alt", 27017: "MongoDB", 9200: "Elasticsearch"
+}
+
+RISKY_PORTS = {21, 23, 445, 3389, 27017, 9200}  # Ports that are often security risks
+
+
+def resolve_host(target: str) -> str:
+    """Resolve hostname to IP address."""
+    try:
+        return socket.gethostbyname(target)
+    except socket.gaierror:
+        console.print(f"[bold red]✗ Could not resolve host: {target}[/bold red]")
+        sys.exit(1)
+
+
+def scan_port(host: str, port: int, timeout: float = 1.0) -> dict:
+    """Scan a single port and return its status."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((host, port))
+        sock.close()
+        return {"port": port, "open": result == 0}
+    except Exception:
+        return {"port": port, "open": False}
+
+
+def run_port_scan(target: str, ports: list, timeout: float = 1.0) -> list:
+    """Run port scan with threading and progress bar."""
+    results = []
+    
+    console.print(f"\n[bold yellow]⚡ Scanning {len(ports)} ports on[/bold yellow] [bold white]{target}[/bold white]")
+    
+    with Progress(
+        SpinnerColumn(style="cyan"),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=40, style="cyan", complete_style="bold cyan"),
+        TextColumn("[bold cyan]{task.percentage:>3.0f}%[/bold cyan]"),
+        console=console,
+        transient=True
+    ) as progress:
+        task = progress.add_task("[cyan]Scanning ports...", total=len(ports))
+        
+        with concurrent.futures.ThreadPoolExecutor(max_workers=100) as executor:
+            futures = {executor.submit(scan_port, target, port, timeout): port for port in ports}
+            for future in concurrent.futures.as_completed(futures):
+                result = future.result()
+                results.append(result)
+                progress.advance(task)
+    
+    return sorted(results, key=lambda x: x["port"])
+
+
+def display_port_results(results: list, target: str):
+    """Display port scan results in a rich table."""
+    open_ports = [r for r in results if r["open"]]
+    
+    console.print(Rule("[bold cyan]PORT SCAN RESULTS[/bold cyan]", style="cyan"))
+    
+    if not open_ports:
+        console.print(Panel(
+            "[bold green]✓ No open ports found in scanned range[/bold green]",
+            style="green"
+        ))
+        return
+    
+    table = Table(
+        box=box.ROUNDED,
+        border_style="cyan",
+        header_style="bold cyan",
+        show_lines=True,
+        title=f"[bold]Open Ports on {target}[/bold]",
+        title_style="bold white"
+    )
+    
+    table.add_column("Port", style="bold white", justify="center", width=8)
+    table.add_column("Service", style="bold yellow", width=16)
+    table.add_column("Risk Level", justify="center", width=12)
+    table.add_column("Note", style="dim white")
+    
+    for r in open_ports:
+        port = r["port"]
+        service = COMMON_PORTS.get(port, "Unknown")
+        is_risky = port in RISKY_PORTS
+        
+        risk_text = Text("⚠ HIGH", style="bold red") if is_risky else Text("✓ NORMAL", style="bold green")
+        note = "Potentially dangerous if exposed to internet" if is_risky else "Standard service port"
+        
+        table.add_row(str(port), service, risk_text, note)
+    
+    console.print(table)
+    
+    risky = [r for r in open_ports if r["port"] in RISKY_PORTS]
+    console.print(f"\n  [bold white]Summary:[/bold white] [cyan]{len(open_ports)}[/cyan] open ports found", end="")
+    if risky:
+        console.print(f" [dim]|[/dim] [bold red]{len(risky)} high-risk port(s) detected[/bold red]")
+    else:
+        console.print(f" [dim]|[/dim] [bold green]No high-risk ports[/bold green]")
+
+
+def audit_http_headers(target: str, use_https: bool = True) -> dict:
+    """Fetch and audit HTTP security headers."""
+    scheme = "https" if use_https else "http"
+    url = f"{scheme}://{target}"
+    
+    # Ensure target doesn't already have scheme
+    if target.startswith("http"):
+        url = target
+    
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        
+        req = urllib.request.Request(url, headers={"User-Agent": "SecureScout/1.0"})
+        handler = urllib.request.HTTPSHandler(context=ctx)
+        opener = urllib.request.build_opener(handler)
+        
+        with opener.open(req, timeout=10) as response:
+            headers = dict(response.headers)
+            status_code = response.status
+            server = headers.get("Server", headers.get("server", "Not disclosed"))
+            return {"headers": headers, "status": status_code, "server": server, "url": url, "error": None}
+    
+    except urllib.error.HTTPError as e:
+        # Still get headers even on HTTP errors
+        headers = dict(e.headers) if e.headers else {}
+        return {"headers": headers, "status": e.code, "server": headers.get("Server", "Unknown"), "url": url, "error": None}
+    except Exception as e:
+        if use_https:
+            return audit_http_headers(target, use_https=False)
+        return {"headers": {}, "status": None, "server": "Unknown", "url": url, "error": str(e)}
+
+
+def display_header_audit(audit: dict, target: str):
+    """Display HTTP header audit results."""
+    console.print(Rule("[bold cyan]HTTP HEADER SECURITY AUDIT[/bold cyan]", style="cyan"))
+    
+    if audit["error"]:
+        console.print(Panel(f"[bold red]✗ Could not connect to {target}\n{audit['error']}[/bold red]", style="red"))
+        return
+    
+    # Connection info panel
+    status_color = "green" if str(audit["status"]).startswith("2") else "yellow"
+    info_text = (
+        f"[bold white]URL:[/bold white]     [cyan]{audit['url']}[/cyan]\n"
+        f"[bold white]Status:[/bold white]  [bold {status_color}]{audit['status']}[/bold {status_color}]\n"
+        f"[bold white]Server:[/bold white]  [yellow]{audit['server']}[/yellow]"
+    )
+    console.print(Panel(info_text, title="[bold]Connection Info[/bold]", border_style="cyan"))
+    
+    # Server disclosure warning
+    if audit["server"] != "Not disclosed" and audit["server"] != "Unknown":
+        console.print(f"\n  [bold yellow]⚠ Server header discloses software:[/bold yellow] [red]{audit['server']}[/red]")
+        console.print(f"  [dim]  Consider hiding server version info to reduce attack surface[/dim]")
+    
+    # Headers audit table
+    table = Table(
+        box=box.ROUNDED,
+        border_style="cyan",
+        header_style="bold cyan",
+        show_lines=True,
+        title="[bold]Security Header Analysis[/bold]",
+        title_style="bold white"
+    )
+    
+    table.add_column("Header", style="bold white", width=30)
+    table.add_column("Status", justify="center", width=10)
+    table.add_column("Severity", justify="center", width=10)
+    table.add_column("Details", width=45)
+    
+    present, missing_high, missing_med, missing_low = 0, 0, 0, 0
+    
+    # Normalize headers to lowercase for lookup
+    lowered = {k.lower(): v for k, v in audit["headers"].items()}
+    
+    for header, info in SECURITY_HEADERS.items():
+        found = lowered.get(header.lower())
+        severity = info["severity"]
+        
+        if found:
+            present += 1
+            status = Text("✓ PRESENT", style="bold green")
+            detail = Text(found[:50] + ("..." if len(found) > 50 else ""), style="dim green")
+        else:
+            if severity == "HIGH":
+                missing_high += 1
+                status = Text("✗ MISSING", style="bold red")
+            elif severity == "MEDIUM":
+                missing_med += 1
+                status = Text("✗ MISSING", style="bold yellow")
+            else:
+                missing_low += 1
+                status = Text("✗ MISSING", style="dim yellow")
+            detail = Text(info["recommendation"], style="dim")
+        
+        sev_style = {"HIGH": "bold red", "MEDIUM": "bold yellow", "LOW": "dim white"}[severity]
+        
+        table.add_row(header, status, Text(severity, style=sev_style), detail)
+    
+    console.print(table)
+    
+    # Score calculation
+    total = len(SECURITY_HEADERS)
+    score = int((present / total) * 100)
+    score_color = "green" if score >= 70 else "yellow" if score >= 40 else "red"
+    grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 55 else "D" if score >= 40 else "F"
+    
+    console.print(f"\n  [bold white]Security Score:[/bold white] [bold {score_color}]{score}/100 (Grade: {grade})[/bold {score_color}]")
+    if missing_high:
+        console.print(f"  [bold red]  {missing_high} critical header(s) missing[/bold red]")
+    if missing_med:
+        console.print(f"  [bold yellow]  {missing_med} medium-risk header(s) missing[/bold yellow]")
+
+
+def parse_ports(port_str: str) -> list:
+    """Parse port string like '80,443,8080-8090' into a list of ints."""
+    ports = []
+    for part in port_str.split(","):
+        part = part.strip()
+        if "-" in part:
+            start, end = part.split("-", 1)
+            ports.extend(range(int(start), int(end) + 1))
+        else:
+            ports.append(int(part))
+    return sorted(set(ports))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="SecureScout - Security Scanning CLI Tool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  securescout.py scanme.nmap.org --all
+  securescout.py example.com --ports 80,443,8080
+  securescout.py example.com --ports 1-1000
+  securescout.py example.com --headers
+        """
+    )
+    
+    parser.add_argument("target", help="Target hostname or IP address")
+    parser.add_argument("--ports", help="Ports to scan (e.g. 80,443 or 1-1024)", default=None)
+    parser.add_argument("--headers", action="store_true", help="Run HTTP header security audit")
+    parser.add_argument("--all", action="store_true", help="Run all scans (ports + headers)")
+    parser.add_argument("--timeout", type=float, default=1.0, help="Port scan timeout in seconds (default: 1.0)")
+    parser.add_argument("--top-ports", action="store_true", help="Scan common top ports only")
+    
+    args = parser.parse_args()
+    
+    # Print banner
+    console.print(BANNER)
+    
+    # Validate we have something to do
+    if not (args.ports or args.headers or args.all or args.top_ports):
+        console.print(Panel(
+            "[yellow]No scan type specified. Use --all, --ports, --headers, or --top-ports\n"
+            "Run with --help for usage examples.[/yellow]",
+            title="[bold yellow]Hint[/bold yellow]", border_style="yellow"
+        ))
+        sys.exit(1)
+    
+    target = args.target.strip()
+    
+    # Print scan info
+    console.print(Panel(
+        f"[bold white]Target:[/bold white]    [cyan]{target}[/cyan]\n"
+        f"[bold white]Started:[/bold white]   [dim]{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}[/dim]\n"
+        f"[bold white]Scans:[/bold white]     [yellow]{'Port Scan + HTTP Headers' if (args.all or (args.ports and args.headers)) else 'Port Scan' if (args.ports or args.top_ports) else 'HTTP Headers'}[/yellow]",
+        title="[bold cyan]🔍 SecureScout Scan[/bold cyan]",
+        border_style="cyan"
+    ))
+    
+    # Resolve host
+    ip = resolve_host(target)
+    if ip != target:
+        console.print(f"  [dim]Resolved [cyan]{target}[/cyan] → [white]{ip}[/white][/dim]\n")
+    
+    # Port scan
+    if args.all or args.ports or args.top_ports:
+        if args.top_ports or args.all:
+            ports = list(COMMON_PORTS.keys())
+        elif args.ports:
+            try:
+                ports = parse_ports(args.ports)
+            except ValueError:
+                console.print("[red]Invalid port format. Use: 80,443 or 1-1024[/red]")
+                sys.exit(1)
+        
+        results = run_port_scan(ip, ports, args.timeout)
+        display_port_results(results, target)
+    
+    # HTTP header audit
+    if args.all or args.headers:
+        console.print()
+        with console.status("[cyan]Fetching HTTP headers...[/cyan]", spinner="dots"):
+            audit = audit_http_headers(target)
+        display_header_audit(audit, target)
+    
+    # Footer
+    console.print(f"\n{Rule(style='dim cyan')}")
+    console.print(f"[dim]  Scan completed at {datetime.now().strftime('%H:%M:%S')} | SecureScout v1.0.0[/dim]\n")
+
+
+if __name__ == "__main__":
+    main()
